@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <regex>
@@ -575,10 +576,14 @@ void add_input_type_embedding(const VibeVoiceConfig& cfg,
 // `scaled_latents` has shape [vae_dim * n_frames] in row-major (latent
 // fastest), matching what `ggml_new_tensor_3d(ctx, F32, n_frames, vae_dim, 1)`
 // expects when ne[0] = n_frames is the contiguous dim.
-std::vector<float> decode_latent_sequence(const VibeVoiceConfig&  cfg,
-                                          const VibeVoiceWeights& w,
-                                          const float*            scaled_latents,
-                                          int                     n_frames) {
+// Single-shot acoustic decode: the whole latent sequence is upsampled to
+// audio in one graph. Peak activation memory scales with n_frames (the last
+// decoder stages run at 24 kHz), so this is only used for short sequences;
+// longer ones go through decode_latent_streaming below.
+std::vector<float> decode_latent_single_shot(const VibeVoiceConfig&  cfg,
+                                             const VibeVoiceWeights& w,
+                                             const float*            scaled_latents,
+                                             int                     n_frames) {
     if (n_frames <= 0) return {};
     // Backend-aware compute: build the graph in a no_alloc ctx, allocate
     // leaf tensors on the active backend's buffer, upload input via
@@ -612,6 +617,141 @@ std::vector<float> decode_latent_sequence(const VibeVoiceConfig&  cfg,
     ggml_backend_buffer_free(in_buf);
     ggml_free(ctx);
     return samples;
+}
+
+// Per-chunk default for the streaming decode, in latent frames. Each frame
+// upsamples to 3200 audio samples, so peak decoder activation memory and
+// ggml-cuda's IM2COL gridDim.y limit (65535 over the
+// 24 kHz time axis) both scale with this. CUDA stays well under the limit at
+// 15 frames (48 k samples); CPU can afford much larger chunks. Override with
+// VIBEVOICE_DECODE_CHUNK_FRAMES.
+int decode_chunk_frames() {
+    if (const char* env = std::getenv("VIBEVOICE_DECODE_CHUNK_FRAMES")) {
+        const int v = std::atoi(env);
+        if (v > 0) return v;
+    }
+    const ggml_backend_t b = vv::backend();
+    const bool is_cuda = b &&
+        std::string(ggml_backend_name(b)).find("CUDA") != std::string::npos;
+    return is_cuda ? 15 : 64;
+}
+
+// One streaming decode chunk: builds the decoder graph against `cache`, runs
+// it, and pulls each conv's trailing context into the cache for the next
+// call. `chunk` is the packed latent slice [vae_dim * C] in ggml ne layout
+// (time fastest: data[d * C + t]). Returns this chunk's C * 3200 audio
+// samples.
+std::vector<float> run_decoder_chunk_streaming(const VibeVoiceConfig&  cfg,
+                                               const VibeVoiceWeights& w,
+                                               const std::vector<float>& chunk,
+                                               int                       C,
+                                               StreamingCache&           cache) {
+    struct ggml_init_params p {};
+    p.mem_size = ggml_tensor_overhead() * 32768 + ggml_graph_overhead_custom(32768, false);
+    p.no_alloc = true;
+    struct ggml_context* ctx = ggml_init(p);
+    if (!ctx) return {};
+
+    struct ggml_tensor* z = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, cfg.vae_dim, 1);
+    ggml_set_name(z, "decode_z_chunk");
+    struct ggml_tensor* y = decoder_forward_streaming(ctx, z, w.at_dec, cfg.acoustic, cache);
+
+    struct ggml_cgraph* gf = ggml_new_graph_custom(ctx, 32768, false);
+    ggml_build_forward_expand(gf, y);
+    // Keep each conv's "trailing context" view alive in the graph so its
+    // memory survives until we copy it back into the cache.
+    for (auto& kv : cache) {
+        if (kv.second.next_view) ggml_build_forward_expand(gf, kv.second.next_view);
+    }
+
+    ggml_backend_buffer_t in_buf = vv::allocate_ctx_tensors(ctx);
+    if (!in_buf) { ggml_free(ctx); return {}; }
+    ggml_backend_tensor_set(z, chunk.data(), 0, sizeof(float) * cfg.vae_dim * C);
+
+    // Populate the per-conv prefixes: zeros on the first chunk, the previous
+    // chunk's tail thereafter. (.data is only valid after the alloc above.)
+    for (auto& kv : cache) {
+        StreamingCacheEntry& e = kv.second;
+        if (!e.prefix || e.T == 0) continue;
+        const size_t need = static_cast<size_t>(e.T) * e.C;
+        if (cache.is_first_chunk || e.data.size() != need) {
+            std::vector<float> zeros(need, 0.0f);
+            ggml_backend_tensor_set(e.prefix, zeros.data(), 0, sizeof(float) * need);
+        } else {
+            ggml_backend_tensor_set(e.prefix, e.data.data(), 0, sizeof(float) * need);
+        }
+    }
+
+    if (!vv::compute_graph(gf)) {
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        return {};
+    }
+    const int T_full = static_cast<int>(y->ne[0]);
+    std::vector<float> samples(T_full);
+    ggml_backend_tensor_get(y, samples.data(), 0, sizeof(float) * T_full);
+
+    // Carry each conv's trailing context into the cache for the next chunk.
+    for (auto& kv : cache) {
+        StreamingCacheEntry& e = kv.second;
+        if (!e.next_view || e.T == 0) continue;
+        const size_t n = static_cast<size_t>(e.T) * e.C;
+        e.data.assign(n, 0.0f);
+        ggml_backend_tensor_get(e.next_view, e.data.data(), 0, sizeof(float) * n);
+        e.next_view = nullptr;
+        e.prefix    = nullptr;
+    }
+    cache.is_first_chunk = false;
+    ggml_backend_buffer_free(in_buf);
+    ggml_free(ctx);
+    return samples;
+}
+
+// Acoustic decode entry point. Dispatches short sequences to the single-shot
+// path and longer ones to a chunked streaming decode whose peak memory is
+// bounded to one chunk. The streaming cache makes the concatenated output
+// bit-exact with single-shot. `scaled_latents` is packed [vae_dim * n_frames]
+// in ggml ne layout (time fastest: data[d * n_frames + t]).
+std::vector<float> decode_latent_sequence(const VibeVoiceConfig&  cfg,
+                                          const VibeVoiceWeights& w,
+                                          const float*            scaled_latents,
+                                          int                     n_frames) {
+    if (n_frames <= 0) return {};
+
+    const int chunk = decode_chunk_frames();
+    if (n_frames <= chunk) {
+        return decode_latent_single_shot(cfg, w, scaled_latents, n_frames);
+    }
+
+    const int vae = cfg.vae_dim;
+    StreamingCache cache;
+    cache.is_first_chunk = true;
+
+    // Audio samples per latent frame = product of the decoder upsample ratios.
+    size_t upsample = 1;
+    for (int r : cfg.acoustic.ratios) upsample *= static_cast<size_t>(r);
+
+    std::vector<float> out;
+    out.reserve(static_cast<size_t>(n_frames) * upsample);
+
+    for (int off = 0; off < n_frames; off += chunk) {
+        const int end = std::min(off + chunk, n_frames);
+        const int C   = end - off;
+        cache.is_final_chunk = (end == n_frames);
+
+        // Slice this chunk into a contiguous [vae_dim * C] (time fastest)
+        // buffer matching the z tensor layout.
+        std::vector<float> cp(static_cast<size_t>(vae) * C);
+        for (int d = 0; d < vae; ++d) {
+            const float* src = scaled_latents + static_cast<size_t>(d) * n_frames + off;
+            std::copy(src, src + C, cp.begin() + static_cast<size_t>(d) * C);
+        }
+
+        std::vector<float> seg = run_decoder_chunk_streaming(cfg, w, cp, C, cache);
+        if (seg.empty()) return {};
+        out.insert(out.end(), seg.begin(), seg.end());
+    }
+    return out;
 }
 
 }  // namespace

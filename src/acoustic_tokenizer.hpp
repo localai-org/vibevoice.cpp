@@ -120,6 +120,18 @@ struct ggml_tensor* encoder_forward_streaming(struct ggml_context*    ctx,
                                               const AcousticConfig&   cfg,
                                               StreamingCache&         cache);
 
+// Streaming decoder: same math as decoder_forward, but every causal conv
+// (stem, per-block depthwise mixers, the transposed upsamplers, and the
+// head) reads/writes its left context through `cache`. Driven in chunk
+// order with cache.is_first_chunk / is_final_chunk set by the caller, the
+// concatenated per-chunk audio is bit-exact with a single-shot decode while
+// keeping peak activation memory bounded to one chunk's worth of frames.
+struct ggml_tensor* decoder_forward_streaming(struct ggml_context*  ctx,
+                                              struct ggml_tensor*   z,
+                                              const DecoderWeights& w,
+                                              const AcousticConfig& cfg,
+                                              StreamingCache&       cache);
+
 }  // namespace vv
 
 #endif  // VIBEVOICE_ACOUSTIC_TOKENIZER_HPP

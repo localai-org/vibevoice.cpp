@@ -175,4 +175,77 @@ struct ggml_tensor* sconv_transpose1d_causal(struct ggml_context* ctx,
     return maybe_add_bias_t(ctx, y, bias);
 }
 
+struct ggml_tensor* sconv_transpose1d_causal_streaming(struct ggml_context* ctx,
+                                                       struct ggml_tensor*  x,
+                                                       struct ggml_tensor*  kernel,
+                                                       struct ggml_tensor*  bias,
+                                                       int stride,
+                                                       StreamingCache&      cache,
+                                                       const std::string&   layer_id) {
+    const int K     = static_cast<int>(kernel->ne[0]);
+    const int C_in  = static_cast<int>(x->ne[1]);
+    const int B     = static_cast<int>(x->ne[2]);
+    const int T_in  = static_cast<int>(x->ne[0]);
+    const int S     = stride;
+
+    // Left-context input frames needed so the first kept output sample is
+    // exact: output position p depends on input frames down to
+    // floor((p - K + 1) / S). For the first kept position p = context*S this
+    // reaches context - ceil((K-1)/S), so context = ceil((K-1)/S) frames of
+    // history make the kept region bit-exact vs single-shot.
+    const int context = (K - 1 + S - 1) / S;
+
+    auto& entry = cache[layer_id];
+    entry.T = context;
+    entry.C = C_in;
+
+    // Cache-prefix leaf (filled by caller post-alloc): zeros on the first
+    // chunk, the previous chunk's trailing `context` input frames otherwise.
+    struct ggml_tensor* prefix = nullptr;
+    if (context > 0) {
+        prefix = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, context, C_in, B);
+        ggml_set_name(prefix, ("cache_prefix_" + layer_id).c_str());
+    }
+    entry.prefix = prefix;
+
+    struct ggml_tensor* xp = x;
+    if (prefix) xp = ggml_concat(ctx, prefix, x, /*dim=*/0);
+
+    // ggml-cuda's conv_transpose_1d requires F32 kernels (see the single-shot
+    // path); standardize on F32 so the same graph runs on CPU and CUDA.
+    struct ggml_tensor* k = (kernel->type == GGML_TYPE_F32)
+                              ? kernel
+                              : ggml_cast(ctx, kernel, GGML_TYPE_F32);
+
+    struct ggml_tensor* y_full = ggml_conv_transpose_1d(ctx, k, xp, S, /*p0=*/0, /*d0=*/1);
+    // y_full length = (context + T_in - 1) * S + K. The output frames that
+    // belong to the NEW input frames live at [context*S, (context+T_in)*S);
+    // that upper bound equals the single-shot trimmed length, so the slice
+    // both drops the warmup prefix and applies the causal right-trim.
+    const int64_t out_start = static_cast<int64_t>(context) * S;
+    const int64_t out_len   = static_cast<int64_t>(T_in)    * S;
+    struct ggml_tensor* y = ggml_view_3d(ctx, y_full,
+                                         /*ne0=*/out_len,
+                                         /*ne1=*/y_full->ne[1],
+                                         /*ne2=*/y_full->ne[2],
+                                         /*nb1=*/y_full->nb[1],
+                                         /*nb2=*/y_full->nb[2],
+                                         /*offset=*/static_cast<size_t>(out_start) * y_full->nb[0]);
+    y = ggml_cont(ctx, y);
+
+    // Register a view of the last `context` input frames (of the concatenated
+    // stream) so the caller can carry them into the next chunk.
+    if (context > 0) {
+        const int start = std::max(0, (T_in + context) - context);  // = T_in
+        struct ggml_tensor* view = ggml_view_3d(
+            ctx, xp,
+            /*ne0=*/context, /*ne1=*/C_in, /*ne2=*/B,
+            /*nb1=*/xp->nb[1], /*nb2=*/xp->nb[2],
+            /*offset=*/static_cast<size_t>(start) * xp->nb[0]);
+        entry.next_view = ggml_cont(ctx, view);
+    }
+
+    return maybe_add_bias_t(ctx, y, bias);
+}
+
 }  // namespace vv
