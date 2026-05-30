@@ -110,6 +110,22 @@ struct ggml_tensor* sconv_transpose1d_causal(struct ggml_context* ctx,
                                              struct ggml_tensor*  bias,   // [C_out] or null
                                              int stride);
 
+// Streaming variant of sconv_transpose1d_causal. Mirrors
+// sconv1d_causal_streaming: prepends `context = ceil((K-1)/stride)` input
+// frames from the cache (zeros on the first chunk), runs the transposed
+// conv on the concatenated input, then slices the output region that
+// belongs to the NEW frames ([context*stride, (context+T_in)*stride)) so
+// the per-chunk outputs concatenate bit-exact with a single-shot pass.
+// Registers a view of the last `context` input frames as
+// cache[layer_id].next_view for the caller to copy out post-compute.
+struct ggml_tensor* sconv_transpose1d_causal_streaming(struct ggml_context* ctx,
+                                                       struct ggml_tensor*  x,      // [T, C_in, B]
+                                                       struct ggml_tensor*  kernel, // [K, C_out, C_in]
+                                                       struct ggml_tensor*  bias,   // [C_out] or null
+                                                       int stride,
+                                                       StreamingCache&      cache,
+                                                       const std::string&   layer_id);
+
 }  // namespace vv
 
 #endif  // VIBEVOICE_CONV1D_HPP
